@@ -1,0 +1,37 @@
+[package]
+name = "gtreader"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Fast parallel reader for VCF/BCF genotypes: GT decoded to compact allele codes, with sample subsetting and tabix/CSI region queries"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/CarterCole/gtreader"
+readme = "README.md"
+keywords = ["vcf", "bcf", "genotype", "bioinformatics", "genomics"]
+categories = ["science", "parser-implementations", "encoding"]
+exclude = ["/.github", "/target"]
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+memchr = "2.7"
+noodles = { version = "0.121.0", features = ["bgzf", "vcf", "bcf", "csi", "tabix", "core"] }
+noodles-bgzf = { version = "0.54.0", optional = true }
+rayon = "1.10"
+thiserror = "2"
+
+[features]
+default = ["libdeflate"]
+# Inflate BGZF with libdeflate (C, compiled by the `cc` crate). Without it noodles
+# uses zlib-rs (pure Rust), which costs about 45% more CPU on 1000 Genomes data.
+libdeflate = ["dep:noodles-bgzf", "noodles-bgzf/libdeflate"]
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[profile.bench]
+codegen-units = 1
+lto = "thin"

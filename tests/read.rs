@@ -1,0 +1,267 @@
+//! Integration tests on a small 1000 Genomes chr22 fixture (see `examples/make_fixture.rs`).
+
+use gtreader::{ABSENT, Error, Format, MISSING, Reader, Record, Region, SampleFilter};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+const N_RECORDS: usize = 1500;
+const SAMPLES: [&str; 6] = ["HG00096", "HG00097", "HG00099", "HG00100", "HG00101", "HG00102"];
+
+fn data(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)
+}
+
+fn vcf_text() -> String {
+    let mut s = String::new();
+    flate2::read::MultiGzDecoder::new(std::fs::File::open(data("chr22_1kg.vcf.gz")).unwrap())
+        .read_to_string(&mut s)
+        .unwrap();
+    s
+}
+
+/// Independent, deliberately simple reading of the fixture text.
+fn naive(text: &str, cols: &[usize]) -> Vec<Record> {
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let mut gt = Vec::new();
+            let mut phased = Vec::new();
+            for &c in cols {
+                let g = f[9 + c];
+                let sep = if g.contains('|') { '|' } else { '/' };
+                let parts: Vec<&str> = g.split(sep).collect();
+                let code = |a: &str| if a == "." { MISSING } else { a.parse().unwrap() };
+                gt.push(code(parts[0]));
+                gt.push(if parts.len() > 1 { code(parts[1]) } else { ABSENT });
+                phased.push(sep == '|' || parts.len() == 1);
+            }
+            Record {
+                chrom: f[0].to_string(),
+                pos: f[1].parse().unwrap(),
+                id: f[2].to_string(),
+                ref_allele: f[3].to_string(),
+                alts: if f[4] == "." { vec![] } else { f[4].split(',').map(str::to_string).collect() },
+                gt,
+                phased,
+            }
+        })
+        .collect()
+}
+
+fn all_cols() -> Vec<usize> {
+    (0..SAMPLES.len()).collect()
+}
+
+fn in_region(recs: &[Record], rg: &Region) -> Vec<Record> {
+    recs.iter().filter(|r| rg.contains(&r.chrom, r.pos)).cloned().collect()
+}
+
+/// BCF goes through noodles, which may write IDs differently; compare the rest.
+fn strip_ids(mut v: Vec<Record>) -> Vec<Record> {
+    for r in &mut v {
+        r.id.clear();
+    }
+    v
+}
+
+fn copies(dir: &Path) -> (PathBuf, PathBuf) {
+    let text = vcf_text();
+    let plain = dir.join("x.vcf");
+    std::fs::write(&plain, &text).unwrap();
+    let gz = dir.join("x.vcf.gz");
+    let mut e = flate2::write::GzEncoder::new(std::fs::File::create(&gz).unwrap(), flate2::Compression::fast());
+    e.write_all(text.as_bytes()).unwrap();
+    e.finish().unwrap();
+    (plain, gz)
+}
+
+#[test]
+fn reads_bgzf_vcf() {
+    let mut r = Reader::open(data("chr22_1kg.vcf.gz")).unwrap();
+    assert_eq!(r.format(), Format::Bgzf);
+    assert_eq!(r.samples(), SAMPLES);
+    assert_eq!(r.header().file_format(), Some("VCFv4.1"));
+    assert!(r.header().contigs.iter().any(|c| c.id == "22" && c.length == Some(51304566)));
+    let recs = r.read_all().unwrap();
+    assert_eq!(recs.len(), N_RECORDS);
+    assert_eq!(r.lines_read(), N_RECORDS as u64);
+    assert_eq!(recs[0].pos, 16050075);
+    assert_eq!(recs, naive(&vcf_text(), &all_cols()));
+    // the fixture has multi-allelic sites with allele codes above 1
+    assert!(recs.iter().any(|r| r.alts.len() > 1 && r.gt.contains(&2)));
+    assert!(recs.iter().all(|r| r.phased.iter().all(|&p| p)));
+}
+
+#[test]
+fn every_format_agrees() {
+    let want = naive(&vcf_text(), &all_cols());
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, gz) = copies(dir.path());
+    for (path, fmt) in [(plain, Format::Vcf), (gz, Format::Gzip)] {
+        let mut r = Reader::open(&path).unwrap();
+        assert_eq!(r.format(), fmt);
+        assert_eq!(r.read_all().unwrap(), want, "{fmt:?}");
+    }
+    let mut r = Reader::open(data("chr22_1kg.bcf")).unwrap();
+    assert_eq!(r.format(), Format::Bcf);
+    assert_eq!(r.samples(), SAMPLES);
+    assert_eq!(strip_ids(r.read_all().unwrap()), strip_ids(want));
+}
+
+#[test]
+fn sample_filters() {
+    let text = vcf_text();
+    let f = SampleFilter::include(["HG00102", "HG00097", "NOT_THERE"]);
+    let mut r = Reader::builder().samples(f).open(data("chr22_1kg.vcf.gz")).unwrap();
+    // header order, not list order
+    assert_eq!(r.samples(), ["HG00097", "HG00102"]);
+    assert_eq!(r.read_all().unwrap(), naive(&text, &[1, 5]));
+
+    let f = SampleFilter::exclude(["HG00096", "HG00100"]);
+    let mut r = Reader::builder().samples(f).open(data("chr22_1kg.bcf")).unwrap();
+    assert_eq!(r.samples(), ["HG00097", "HG00099", "HG00101", "HG00102"]);
+    assert_eq!(strip_ids(r.read_all().unwrap()), strip_ids(naive(&text, &[1, 2, 4, 5])));
+
+    let f = SampleFilter::include(Vec::<String>::new());
+    let recs = Reader::builder().samples(f).open(data("chr22_1kg.vcf.gz")).unwrap().read_all().unwrap();
+    assert_eq!(recs.len(), N_RECORDS);
+    assert!(recs.iter().all(|r| r.gt.is_empty() && r.phased.is_empty()));
+}
+
+#[test]
+fn regions_with_and_without_index() {
+    let all = naive(&vcf_text(), &all_cols());
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, gz) = copies(dir.path());
+    for spec in ["22:16150000-16160000", "chr22:16,050,075-16050500", "22:16184770", "22:16184000-"] {
+        let rg = Region::parse(spec).unwrap();
+        let want = in_region(&all, &rg);
+        assert!(!want.is_empty(), "{spec}");
+        for (path, indexed) in [
+            (data("chr22_1kg.vcf.gz"), true),
+            (data("chr22_1kg.bcf"), true),
+            (plain.clone(), false),
+            (gz.clone(), false),
+        ] {
+            for use_index in [true, false] {
+                let mut r = Reader::builder().region(rg.clone()).use_index(use_index).open(&path).unwrap();
+                assert_eq!(r.used_index(), indexed && use_index, "{spec} {path:?}");
+                let got = r.read_all().unwrap();
+                assert_eq!(strip_ids(got), strip_ids(want.clone()), "{spec} {path:?} index={use_index}");
+            }
+        }
+    }
+}
+
+#[test]
+fn index_seek_skips_blocks() {
+    // the fixture spans six BGZF blocks; a region near the end must not read them all
+    let rg = Region::parse("22:16180000-16181000").unwrap();
+    let mut r = Reader::builder().region(rg.clone()).open(data("chr22_1kg.vcf.gz")).unwrap();
+    let got = r.read_all().unwrap();
+    assert!(r.used_index());
+    assert!(!got.is_empty());
+    assert!(r.lines_read() < N_RECORDS as u64 / 2, "read {} lines", r.lines_read());
+    // and the streaming path reads up to the region's end only
+    let mut r = Reader::builder().region(rg).use_index(false).open(data("chr22_1kg.vcf.gz")).unwrap();
+    assert_eq!(r.read_all().unwrap(), got);
+}
+
+#[test]
+fn empty_regions() {
+    for spec in ["21", "22:1-100", "22:20000000-30000000", "X:1-1000000"] {
+        let rg = Region::parse(spec).unwrap();
+        for path in [data("chr22_1kg.vcf.gz"), data("chr22_1kg.bcf")] {
+            let mut r = Reader::builder().region(rg.clone()).open(&path).unwrap();
+            assert_eq!(r.next_batch().unwrap(), None, "{spec} {path:?}");
+        }
+    }
+}
+
+#[test]
+fn small_batches_and_thread_pools() {
+    let want = Reader::open(data("chr22_1kg.vcf.gz")).unwrap().read_all().unwrap();
+    for (threads, batch) in [(1, 1), (2, 1000), (3, 50_000), (8, 1 << 20)] {
+        let r = Reader::builder().threads(threads).batch_bytes(batch).open(data("chr22_1kg.vcf.gz")).unwrap();
+        let mut got = Vec::new();
+        let mut n_batches = 0;
+        for b in r {
+            let b = b.unwrap();
+            assert!(!b.is_empty());
+            n_batches += 1;
+            got.extend(b);
+        }
+        assert_eq!(got, want, "threads={threads} batch={batch}");
+        if batch <= 1000 {
+            assert!(n_batches > 10);
+        }
+    }
+    let r = Reader::builder().threads(4).decompress_threads(1).open(data("chr22_1kg.bcf")).unwrap();
+    assert_eq!(r.map(|b| b.unwrap().len()).sum::<usize>(), N_RECORDS);
+}
+
+#[test]
+fn early_drop_does_not_hang() {
+    for path in [data("chr22_1kg.vcf.gz"), data("chr22_1kg.bcf")] {
+        let mut r = Reader::builder().batch_bytes(1000).open(&path).unwrap();
+        assert!(r.next_batch().unwrap().is_some());
+        drop(r);
+    }
+}
+
+const SYNTHETIC: &str = "##fileformat=VCFv4.2\n\
+##contig=<ID=chrX>\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tm1\tf1\tf2\n\
+chrX\t100\trs1\tA\tG\t.\tPASS\t.\tGT\t1\t0|1\t1/1\r\n\
+chrX\t200\t.\tC\tT,G,A,AC,AG,AT,CA,CG,CT,GA,GC,GG\t.\t.\t.\tGT:DP\t.:3\t12|0:5\t./.:0\n\
+chrX\t300\t.\tG\t.\t.\t.\t.\tDP:GT\t3:0\t4\t5:.|1\n\
+chrX\t400\t.\tG\tT\t.\t.\t.\n";
+
+#[test]
+fn haploid_missing_and_odd_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("x.vcf");
+    std::fs::write(&p, SYNTHETIC).unwrap();
+    let recs = Reader::open(&p).unwrap().read_all().unwrap();
+    assert_eq!(recs.len(), 4);
+    assert_eq!(recs[0].gt, [1, ABSENT, 0, 1, 1, 1]);
+    assert_eq!(recs[0].phased, [true, true, false]);
+    assert!(recs[0].is_haploid(0));
+    assert_eq!(recs[1].gt, [MISSING, ABSENT, 12, 0, MISSING, MISSING]);
+    assert_eq!(recs[1].n_alleles(), 13);
+    assert!(recs[2].alts.is_empty());
+    assert_eq!(recs[2].gt, [0, ABSENT, MISSING, ABSENT, MISSING, 1]);
+    assert_eq!(recs[3].gt, [MISSING; 6]);
+
+    // `X` and `chrX` name the same chromosome
+    let rg = Region::parse("X:150-300").unwrap();
+    let got = Reader::builder().region(rg).open(&p).unwrap().read_all().unwrap();
+    assert_eq!(got.iter().map(|r| r.pos).collect::<Vec<_>>(), [200, 300]);
+}
+
+#[test]
+fn errors() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(Reader::open(dir.path().join("nope.vcf")), Err(Error::Io { .. })));
+
+    let p = dir.path().join("raw.bcf");
+    std::fs::write(&p, b"BCF\x02\x02rest").unwrap();
+    assert!(matches!(Reader::open(&p), Err(Error::Unsupported(_))));
+
+    let p = dir.path().join("noheader.vcf");
+    std::fs::write(&p, "22\t1\t.\tA\tG\t.\t.\t.\n").unwrap();
+    assert!(matches!(Reader::open(&p), Err(Error::Header(_))));
+
+    let p = dir.path().join("bad.vcf");
+    let text = SYNTHETIC.replace("12|0:5", "0|1|1:5");
+    std::fs::write(&p, text).unwrap();
+    let e = Reader::open(&p).unwrap().read_all().unwrap_err();
+    assert!(matches!(e, Error::Unsupported(_)));
+    assert!(e.to_string().contains("chrX:200"), "{e}");
+
+    let p = dir.path().join("short.vcf");
+    std::fs::write(&p, SYNTHETIC.replace("\t1/1\r", "\r")).unwrap();
+    let e = Reader::open(&p).unwrap().read_all().unwrap_err();
+    assert!(e.to_string().contains("2 sample columns, header has 3"), "{e}");
+}
