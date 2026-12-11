@@ -3,7 +3,7 @@
 //! ```text
 //! cargo run --release --example bench -- ALL.chr22.phase3.vcf.gz \
 //!     [--threads 8] [--decompress-threads K] [--region 22:16000000-20000000] \
-//!     [--samples N] [--decompress-only]
+//!     [--samples N] [--ploidy P] [--decompress-only]
 //! ```
 //!
 //! `--samples N` keeps the first N samples. `--decompress-only` just inflates the
@@ -21,6 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut region = None;
     let mut n_samples = None;
     let mut decompress_only = false;
+    let mut ploidy = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--threads" => threads = Some(args.next().ok_or("--threads N")?.parse::<usize>()?),
@@ -28,6 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--region" => region = Some(Region::parse(&args.next().ok_or("--region R")?)?),
             "--samples" => n_samples = Some(args.next().ok_or("--samples N")?.parse::<usize>()?),
             "--decompress-only" => decompress_only = true,
+            "--ploidy" => ploidy = Some(args.next().ok_or("--ploidy P")?.parse::<u8>()?),
             _ if path.is_none() => path = Some(a),
             _ => return Err(format!("unexpected argument {a}").into()),
         }
@@ -63,13 +65,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(rg) = region {
         b = b.region(rg);
     }
+    if let Some(p) = ploidy {
+        b = b.ploidy(p);
+    }
     if let Some(n) = n_samples {
         let probe = Reader::open(&path)?;
         b = b.samples(SampleFilter::include(probe.header().samples.iter().take(n).cloned()));
     }
     let mut reader = b.open(&path)?;
     let n_kept = reader.samples().len();
-    let (mut records, mut alt, mut missing, mut haploid) = (0u64, 0u64, 0u64, 0u64);
+    let (mut records, mut alt, mut missing, mut absent) = (0u64, 0u64, 0u64, 0u64);
     while let Some(batch) = reader.next_batch()? {
         records += batch.len() as u64;
         for rec in &batch {
@@ -77,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match a {
                     0 => {}
                     MISSING => missing += 1,
-                    ABSENT => haploid += 1,
+                    ABSENT => absent += 1,
                     _ => alt += 1,
                 }
             }
@@ -87,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gts = records * n_kept as u64;
     println!(
         "format={:?} threads={} samples={n_kept} records={records} genotypes={gts} seconds={s:.2} \
-         Mgt/s={:.0} records/s={:.0} index={} alt_alleles={alt} missing={missing} haploid={haploid}",
+         Mgt/s={:.0} records/s={:.0} index={} alt_alleles={alt} missing={missing} absent={absent}",
         reader.format(),
         threads.map_or("default".to_string(), |n| n.to_string()),
         gts as f64 / s / 1e6,

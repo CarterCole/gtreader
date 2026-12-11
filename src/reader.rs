@@ -36,6 +36,7 @@ pub struct ReaderBuilder {
     samples: SampleFilter,
     batch_bytes: usize,
     use_index: bool,
+    ploidy: u8,
 }
 
 impl Default for ReaderBuilder {
@@ -47,6 +48,7 @@ impl Default for ReaderBuilder {
             samples: SampleFilter::all(),
             batch_bytes: DEFAULT_BATCH_BYTES,
             use_index: true,
+            ploidy: 2,
         }
     }
 }
@@ -56,7 +58,7 @@ impl ReaderBuilder {
     /// and decompresses with one BGZF worker per core.
     ///
     /// With `threads(n)` the reader builds its own parse pool and splits `n` between
-    /// it and BGZF decompression (half each, at least one; see
+    /// it and BGZF decompression (a quarter for decompression, at least one; see
     /// [`decompress_threads`](Self::decompress_threads) to set the split). One more
     /// light thread feeds the pipeline.
     pub fn threads(mut self, n: usize) -> Self {
@@ -64,7 +66,7 @@ impl ReaderBuilder {
         self
     }
 
-    /// Number of BGZF decompression workers (default: half of [`threads`](Self::threads)).
+    /// Number of BGZF decompression workers (default: a quarter of [`threads`](Self::threads), at least one).
     /// With `threads(n)` set, the parse pool gets the remaining `n - k` threads (at least one).
     pub fn decompress_threads(mut self, k: usize) -> Self {
         self.decompress_threads = Some(k.max(1));
@@ -89,6 +91,16 @@ impl ReaderBuilder {
     /// parallelize better; smaller ones use less memory.
     pub fn batch_bytes(mut self, n: usize) -> Self {
         self.batch_bytes = n.max(1);
+        self
+    }
+
+    /// Allele slots per sample (default 2). Calls with fewer alleles are padded
+    /// with [`ABSENT`](crate::ABSENT); a call with more is an error. Use 1 for
+    /// haploid-only data (mitochondria, bacteria) to halve the genotype memory, and
+    /// the largest ploidy in the file for polyploid data. Ploidies 1 to 4 have
+    /// specialised parsers; higher ones work at somewhat lower speed.
+    pub fn ploidy(mut self, n: u8) -> Self {
+        self.ploidy = n.max(1);
         self
     }
 
@@ -137,6 +149,7 @@ pub struct Reader {
     seen_region_chrom: bool,
     done: bool,
     n_lines: u64,
+    ploidy: u8,
     path: PathBuf,
 }
 
@@ -155,7 +168,7 @@ impl Reader {
         let (parse_threads, bgzf_threads) = match (opts.threads, opts.decompress_threads) {
             (Some(n), Some(k)) => (Some(n.saturating_sub(k).max(1)), k),
             (Some(n), None) => {
-                let k = n.div_ceil(2);
+                let k = n.div_ceil(4);
                 (Some((n - k).max(1)), k)
             }
             (None, Some(k)) => (None, k),
@@ -253,6 +266,7 @@ impl Reader {
             seen_region_chrom: false,
             done: false,
             n_lines: 0,
+            ploidy: opts.ploidy,
             path: path.to_path_buf(),
         })
     }
@@ -280,6 +294,11 @@ impl Reader {
     /// True if an index was used to jump to the region.
     pub fn used_index(&self) -> bool {
         self.used_index
+    }
+
+    /// Allele slots per sample in every record (see [`ReaderBuilder::ploidy`]).
+    pub fn ploidy(&self) -> u8 {
+        self.ploidy
     }
 
     /// Record lines read so far, including lines outside the region.
@@ -329,6 +348,7 @@ impl Reader {
         }
         self.n_lines += lines.len() as u64;
         let n_out = self.kept.len();
+        let ploidy = self.ploidy;
         let keep = &self.keep;
         let region = &self.region;
         let work = || -> Vec<Result<Option<Record>>> {
@@ -343,7 +363,7 @@ impl Reader {
                             return Ok(None);
                         }
                     }
-                    parse_line(l, keep, n_out).map(Some)
+                    parse_line(l, keep, n_out, ploidy).map(Some)
                 })
                 .collect()
         };
@@ -417,6 +437,7 @@ impl std::fmt::Debug for Reader {
             .field("format", &self.format)
             .field("samples", &self.kept.len())
             .field("region", &self.region)
+            .field("ploidy", &self.ploidy)
             .field("used_index", &self.used_index)
             .finish_non_exhaustive()
     }

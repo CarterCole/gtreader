@@ -42,6 +42,7 @@ fn naive(text: &str, cols: &[usize]) -> Vec<Record> {
                 id: f[2].to_string(),
                 ref_allele: f[3].to_string(),
                 alts: if f[4] == "." { vec![] } else { f[4].split(',').map(str::to_string).collect() },
+                ploidy: 2,
                 gt,
                 phased,
             }
@@ -264,4 +265,76 @@ fn errors() {
     std::fs::write(&p, SYNTHETIC.replace("\t1/1\r", "\r")).unwrap();
     let e = Reader::open(&p).unwrap().read_all().unwrap_err();
     assert!(e.to_string().contains("2 sample columns, header has 3"), "{e}");
+}
+
+const POLYPLOID: &str = "##fileformat=VCFv4.3\n\
+##contig=<ID=chr1,length=1000>\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tp1\tp2\tp3\n\
+chr1\t10\t.\tA\tG\t.\t.\t.\tGT\t0/0/1/1\t0|1|1|1\t0/0\n\
+chr1\t20\t.\tC\tT,G\t.\t.\t.\tGT:DP\t0/1/2/2:7\t./././.:0\t1:3\n\
+chr1\t30\t.\tG\tA\t.\t.\t.\tGT\t1/1/1/1\t0|0|0|1\t0/0/0/1\n";
+
+/// Write `text` as a BGZF BCF with noodles, to check the BCF path at any ploidy.
+fn write_bcf(text: &str, path: &Path) {
+    use noodles::vcf::variant::io::Write as _;
+    let mut r = noodles::vcf::io::Reader::new(text.as_bytes());
+    let header = r.read_header().unwrap();
+    let mut w = noodles::bcf::io::Writer::new(std::fs::File::create(path).unwrap());
+    w.write_header(&header).unwrap();
+    for rec in r.record_bufs(&header) {
+        w.write_variant_record(&header, &rec.unwrap()).unwrap();
+    }
+    w.try_finish().unwrap();
+}
+
+#[test]
+fn polyploid_vcf_and_bcf() {
+    let dir = tempfile::tempdir().unwrap();
+    let vcf = dir.path().join("tetra.vcf");
+    std::fs::write(&vcf, POLYPLOID).unwrap();
+    let bcf = dir.path().join("tetra.bcf");
+    write_bcf(POLYPLOID, &bcf);
+    for path in [&vcf, &bcf] {
+        let mut r = Reader::builder().ploidy(4).open(path).unwrap();
+        assert_eq!(r.ploidy(), 4);
+        let recs = r.read_all().unwrap();
+        assert_eq!(recs.len(), 3, "{path:?}");
+        assert!(recs.iter().all(|r| r.ploidy == 4));
+        assert_eq!(recs[0].gt, [0, 0, 1, 1, 0, 1, 1, 1, 0, 0, ABSENT, ABSENT], "{path:?}");
+        assert_eq!(recs[0].phased, [false, true, false]);
+        assert_eq!(recs[0].call_ploidy(2), 2);
+        assert_eq!(recs[1].gt, [0, 1, 2, 2, MISSING, MISSING, MISSING, MISSING, 1, ABSENT, ABSENT, ABSENT]);
+        assert!(recs[1].is_missing(1) && recs[1].is_haploid(2));
+        assert_eq!(recs[2].alleles(1), [0, 0, 0, 1]);
+        assert_eq!(recs[2].gt_i8()[8..], [0, 0, 0, 1]);
+
+        // the default ploidy of 2 refuses tetraploid calls and says what to use
+        let e = Reader::open(path).unwrap().read_all().unwrap_err();
+        assert!(e.to_string().contains(".ploidy(4)"), "{path:?}: {e}");
+    }
+    // a ploidy above the file's is fine, just padded
+    let recs = Reader::builder().ploidy(6).open(&vcf).unwrap().read_all().unwrap();
+    assert_eq!(recs[2].alleles(0), [1, 1, 1, 1, ABSENT, ABSENT]);
+}
+
+#[test]
+fn ploidy_one_and_diploid_data_at_higher_ploidy() {
+    // the 1000 Genomes fixture read at ploidy 3 keeps the same alleles, padded
+    let two = Reader::open(data("chr22_1kg.vcf.gz")).unwrap().read_all().unwrap();
+    let three = Reader::builder().ploidy(3).open(data("chr22_1kg.vcf.gz")).unwrap().read_all().unwrap();
+    for (a, b) in two.iter().zip(&three) {
+        for s in 0..a.n_samples() {
+            assert_eq!(b.alleles(s), [a.gt[2 * s], a.gt[2 * s + 1], ABSENT]);
+        }
+        assert_eq!(a.phased, b.phased);
+    }
+    // haploid-only data at ploidy 1
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("mt.vcf");
+    std::fs::write(&p, "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\nMT\t73\t.\tA\tG\t.\t.\t.\tGT\t1\t.\n").unwrap();
+    let recs = Reader::builder().ploidy(1).open(&p).unwrap().read_all().unwrap();
+    assert_eq!(recs[0].gt, [1, MISSING]);
+    assert_eq!(recs[0].genotype(0), (1, ABSENT));
 }

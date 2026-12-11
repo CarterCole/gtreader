@@ -12,8 +12,10 @@
 //! - **Samples:** keep all, an include list, an exclude list, or both ([`SampleFilter`]).
 //! - **Regions:** `chr:start-end` ([`Region`]). With a `.tbi` or `.csi` index the
 //!   reader seeks to the region; without one it streams and filters.
-//! - **Genotypes:** allele index per haplotype, [`MISSING`] for `.`, and
-//!   [`ABSENT`] for the second allele of a haploid call ([`Record`]).
+//! - **Genotypes:** `ploidy` allele codes per sample (default 2; see
+//!   [`ReaderBuilder::ploidy`]): an allele index, [`MISSING`] for `.`, or
+//!   [`ABSENT`] for a slot the call doesn't use, such as the second slot of a
+//!   haploid call ([`Record`]).
 //!
 //! ```no_run
 //! use gtreader::{Reader, SampleFilter, ABSENT};
@@ -48,6 +50,6 @@ mod samples;
 pub use error::{Error, Result};
 pub use header::{Contig, Header};
 pub use reader::{Format, Reader, ReaderBuilder};
-pub use record::{ABSENT, MAX_ALLELE, MISSING, Record, codes_as_i8, parse_gt, parse_line};
+pub use record::{ABSENT, MAX_ALLELE, MISSING, Record, codes_as_i8, parse_gt, parse_gt_into, parse_line};
 pub use region::{Region, norm_chrom};
 pub use samples::{SampleFilter, read_id_list};
