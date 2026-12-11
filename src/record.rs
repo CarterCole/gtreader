@@ -59,6 +59,27 @@ impl Record {
     pub fn n_alleles(&self) -> usize {
         1 + self.alts.len()
     }
+
+    /// The allele codes as `i8`, laid out like VCF Zarr's `call_genotype`
+    /// (`variants × samples × 2`, one variant here).
+    ///
+    /// No conversion is needed: [`MISSING`] (255) reads as `-1` (missing) and
+    /// [`ABSENT`] (254) reads as `-2` (fill, the absent allele of a haploid call),
+    /// which are VCF Zarr's codes. `phased` matches VCF Zarr's per-call
+    /// `call_genotype_phased`. Allele indices above 127 come out negative, so check
+    /// `n_alleles() <= 128` first (or use [`Record::gt`] and a wider integer type).
+    #[inline]
+    pub fn gt_i8(&self) -> &[i8] {
+        codes_as_i8(&self.gt)
+    }
+}
+
+/// View a buffer of allele codes as `i8` (see [`Record::gt_i8`]).
+#[inline]
+pub fn codes_as_i8(codes: &[u8]) -> &[i8] {
+    // SAFETY: u8 and i8 have the same size, alignment and validity (every bit
+    // pattern is valid), and the returned slice borrows the same memory.
+    unsafe { std::slice::from_raw_parts(codes.as_ptr().cast::<i8>(), codes.len()) }
 }
 
 /// Parse a GT value: `0|1`, `1/0`, `.`, `./.`, `.|1`, `1` (haploid), multi-digit
@@ -269,6 +290,15 @@ mod tests {
         assert!(r.alts.is_empty());
         assert_eq!(r.gt, vec![MISSING, ABSENT, MISSING, MISSING]);
         assert!(r.is_missing(1));
+    }
+
+    #[test]
+    fn vcf_zarr_view() {
+        let keep = vec![Some(0), Some(1), Some(2)];
+        let r = parse_line(b"X\t5\t.\tC\tT,G\t.\t.\t.\tGT\t1\t./2\t0|1", &keep, 3).unwrap();
+        assert_eq!(r.gt_i8(), [1, -2, -1, 2, 0, 1]);
+        assert_eq!(r.phased, [true, false, true]);
+        assert_eq!(codes_as_i8(&[MISSING, ABSENT, 127, 128]), [-1, -2, 127, -128]);
     }
 
     #[test]

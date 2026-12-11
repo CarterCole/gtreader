@@ -90,6 +90,54 @@ impl fmt::Display for Region {
     }
 }
 
+/// Convert to a [`noodles::core::Region`]. A start of 0 becomes 1, and an end of
+/// `u32::MAX` becomes an open end.
+impl From<&Region> for noodles::core::Region {
+    fn from(r: &Region) -> Self {
+        use noodles::core::Position;
+        let start = Position::try_from(r.start.max(1) as usize).expect("start >= 1");
+        if r.end == u32::MAX {
+            noodles::core::Region::new(r.chrom.as_str(), start..)
+        } else {
+            let end = Position::try_from(r.end.max(1) as usize).expect("end >= 1");
+            noodles::core::Region::new(r.chrom.as_str(), start..=end)
+        }
+    }
+}
+
+impl From<Region> for noodles::core::Region {
+    fn from(r: Region) -> Self {
+        (&r).into()
+    }
+}
+
+/// Convert from a [`noodles::core::Region`]. Fails if the name is not UTF-8 or a
+/// position does not fit in a `u32`. An open start becomes 1, and an open end
+/// becomes `u32::MAX`.
+impl TryFrom<&noodles::core::Region> for Region {
+    type Error = Error;
+    fn try_from(r: &noodles::core::Region) -> Result<Self> {
+        let err = |reason: &str| Error::Region { region: r.to_string(), reason: reason.to_string() };
+        let chrom = std::str::from_utf8(r.name()).map_err(|_| err("name is not UTF-8"))?.to_string();
+        let to_u32 =
+            |p: noodles::core::Position| u32::try_from(usize::from(p)).map_err(|_| err("position above u32::MAX"));
+        let interval = r.interval();
+        let start = interval.start().map(to_u32).transpose()?.unwrap_or(1);
+        let end = interval.end().map(to_u32).transpose()?.unwrap_or(u32::MAX);
+        if start > end {
+            return Err(err("start after end"));
+        }
+        Ok(Region { chrom, start, end })
+    }
+}
+
+impl TryFrom<noodles::core::Region> for Region {
+    type Error = Error;
+    fn try_from(r: noodles::core::Region) -> Result<Self> {
+        Region::try_from(&r)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,5 +164,22 @@ mod tests {
         for s in ["22", "chrX:5-", "1:10-20"] {
             assert_eq!(Region::parse(s).unwrap().to_string(), s);
         }
+    }
+
+    #[test]
+    fn noodles_round_trip() {
+        for spec in ["22", "chr22:1000-2000", "X:5-", "1:7"] {
+            let ours = Region::parse(spec).unwrap();
+            let theirs: noodles::core::Region = (&ours).into();
+            assert_eq!(Region::try_from(&theirs).unwrap(), ours, "{spec}");
+        }
+        let theirs: noodles::core::Region = Region::new("22", 10, 20).into();
+        assert_eq!(theirs.to_string(), "22:10-20");
+        // noodles' parser has no `chr:start-` form, so build an open-ended region directly
+        let theirs = noodles::core::Region::new("chr1", noodles::core::Position::try_from(5).unwrap()..);
+        assert_eq!(Region::try_from(theirs).unwrap(), Region::new("chr1", 5, u32::MAX));
+        // a start of 0 is clamped to 1 on the way to noodles
+        let theirs: noodles::core::Region = Region::new("2", 0, 3).into();
+        assert_eq!(theirs.to_string(), "2:1-3");
     }
 }

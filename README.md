@@ -76,10 +76,11 @@ collects everything that is left.
 | `Reader::header()`, `samples()`, `format()`, `used_index()`, `lines_read()` | Header (all samples), kept sample names, detected `Format`, whether an index seek happened, record lines read. |
 | `Record` | `chrom`, `pos`, `id`, `ref_allele`, `alts`, `gt` (2 codes per kept sample), `phased`; `genotype(s)`, `is_haploid(s)`, `is_missing(s)`, `n_alleles()`. |
 | `Header` | `meta` (every `##` line), `samples`, `contigs`; `file_format()`, `meta_value(key)`. |
-| `Region` | `Region::parse("chr:start-end")`, `FromStr`, `Display`, `contains(chrom, pos)`. |
+| `Region` | `Region::parse("chr:start-end")`, `FromStr`, `Display`, `contains(chrom, pos)`; converts to and from `noodles::core::Region`. |
 | `SampleFilter` | `all()`, `include(ids)`, `exclude(ids)`, `.and_exclude(ids)`, `from_files(include, exclude)`, `keeps(id)`. |
 | `parse_gt`, `parse_line` | The GT and record-line parsers, for callers with their own I/O. |
 | `MISSING`, `ABSENT`, `MAX_ALLELE` | Allele codes 255 and 254, and the largest allele index (253). |
+| `Record::gt_i8()`, `codes_as_i8` | The same codes as `i8`, with no copy: VCF Zarr's `call_genotype` encoding (see below). |
 | `Error` | `Io`, `Header`, `Record`, `Region`, `Unsupported`. |
 
 ### Threads
@@ -99,6 +100,32 @@ pipeline (and for BCF one thread converts records to text).
   as `bgzip`/`tabix` require. Without an index, reading stops at the first record
   past the region's end on its chromosome.
 - Uncompressed BCF is not supported.
+
+### VCF Zarr layout
+
+The allele codes match the [VCF Zarr] convention used by sgkit and bio2zarr.
+`call_genotype` is an integer array of shape variants × samples × ploidy, with
+-1 for a missing allele and -2 for fill (the absent allele of a haploid call).
+Our 255 and 254 are the same bits as `i8` -1 and -2, so `Record::gt_i8()` is a
+VCF Zarr `call_genotype` row as it stands, and `phased` matches the per-call
+`call_genotype_phased`. Allele indices above 127 would read as negative `i8`,
+so check `n_alleles() <= 128` or widen the integer type.
+
+### Compared with other Rust crates
+
+| | gtreader | [noodles] `vcf` | [rust-htslib] `bcf` | [`vcf`] | [bed-reader] |
+|---|---|---|---|---|---|
+| One diploid call | 2 bytes + 1 phased flag, in one flat buffer per record | `Genotype(Vec<Allele>)`, each allele `Option<usize>` + phasing | `Genotype(Vec<GenotypeAllele>)`, decoded per sample | raw GT bytes | `i8`/`f32`/`f64` dosage 0–2 |
+| Missing / haploid | 255 / 254 (`i8` -1 / -2) | `None` / one allele | `*Missing` / one allele | as written | -127 or NaN / not kept |
+| Phasing | per call | per allele | per allele | as written | none |
+| Polyploid, per-allele phase | no | yes | yes | yes | no |
+| Other fields (INFO, FORMAT) | skipped | all | all | all | n/a |
+| Native code | optional libdeflate | none | htslib (C) | none | none |
+| Coordinates | 1-based, inclusive | 1-based `Position` | 0-based `i64` | 1-based | 1-based `bp_position` |
+
+gtreader is not a general VCF library. It decodes only what genotype pipelines
+read, and it reads it into flat buffers. For other fields, or for writing VCF,
+use noodles or rust-htslib. `Region` converts to and from `noodles::core::Region`.
 
 ## Benchmark
 
@@ -158,3 +185,7 @@ restrictions on use.
 
 [rayon]: https://docs.rs/rayon
 [noodles]: https://docs.rs/noodles
+[rust-htslib]: https://docs.rs/rust-htslib
+[`vcf`]: https://docs.rs/vcf
+[bed-reader]: https://docs.rs/bed-reader
+[VCF Zarr]: https://github.com/sgkit-dev/vcf-zarr-spec

@@ -48,6 +48,6 @@ mod samples;
 pub use error::{Error, Result};
 pub use header::{Contig, Header};
 pub use reader::{Format, Reader, ReaderBuilder};
-pub use record::{ABSENT, MAX_ALLELE, MISSING, Record, parse_gt, parse_line};
+pub use record::{ABSENT, MAX_ALLELE, MISSING, Record, codes_as_i8, parse_gt, parse_line};
 pub use region::{Region, norm_chrom};
 pub use samples::{SampleFilter, read_id_list};
