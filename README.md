@@ -1,3 +1,5 @@
+![GTREADER](.github/banner.png)
+
 # gtreader
 
 Fast, parallel reading of **genotypes** from VCF and BCF files, in Rust.
