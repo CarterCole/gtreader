@@ -8,7 +8,8 @@
 //! record objects for panels with thousands of samples.
 //!
 //! - **Inputs:** VCF, gzip VCF, BGZF VCF (`.vcf.gz`) and BGZF BCF, detected from
-//!   the file contents. BGZF decompression and BCF decoding use [noodles].
+//!   the file contents. [noodles] handles BGZF, the BCF header and the indexes;
+//!   VCF lines and BCF records are decoded by this crate, in parallel.
 //! - **Samples:** keep all, an include list, an exclude list, or both ([`SampleFilter`]).
 //! - **Regions:** `chr:start-end` ([`Region`]). With a `.tbi` or `.csi` index the
 //!   reader seeks to the region; without one it streams and filters.
@@ -40,6 +41,7 @@
 
 #![warn(missing_docs)]
 
+mod bcf;
 mod error;
 mod header;
 mod reader;

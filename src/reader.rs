@@ -118,8 +118,9 @@ impl ReaderBuilder {
 
 /// Streaming reader of VCF/BCF records in batches, parsed in parallel.
 ///
-/// A background thread decompresses and cuts the input into line-aligned chunks
-/// while the previous chunk is parsed on a rayon pool. Records come out in file order.
+/// A background thread decompresses and cuts the input into chunks of whole
+/// lines (VCF) or whole records (BCF) while the previous chunk is decoded on a
+/// rayon pool. Records come out in file order.
 ///
 /// ```no_run
 /// use gtreader::{Reader, Region, SampleFilter};
@@ -150,6 +151,8 @@ pub struct Reader {
     done: bool,
     n_lines: u64,
     ploidy: u8,
+    /// For BCF input: the header dictionary and, per contig index, whether it is the region's chromosome.
+    bcf: Option<(crate::bcf::Dict, Vec<bool>)>,
     path: PathBuf,
 }
 
@@ -190,17 +193,18 @@ impl Reader {
         let region = opts.region;
         let mut used_index = false;
         let shown = path.display().to_string();
-        let (header, src): (Header, Box<dyn BufRead + Send>) = match format {
+        let mut bcf_dict = None;
+        let (header, src): (Header, Src) = match format {
             Format::Vcf => {
                 let mut r = BufReader::with_capacity(1 << 20, File::open(path).ctx(|| format!("opening {shown}"))?);
                 let h = Header::parse(&read_header_text(&mut r, &shown)?)?;
-                (h, Box::new(r))
+                (h, Src::Text(Box::new(r)))
             }
             Format::Gzip => {
                 let f = File::open(path).ctx(|| format!("opening {shown}"))?;
                 let mut r = BufReader::with_capacity(1 << 20, flate2::read::MultiGzDecoder::new(f));
                 let h = Header::parse(&read_header_text(&mut r, &shown)?)?;
-                (h, Box::new(r))
+                (h, Src::Text(Box::new(r)))
             }
             Format::Bgzf => {
                 let f = File::open(path).ctx(|| format!("opening {shown}"))?;
@@ -226,12 +230,18 @@ impl Reader {
                     }
                     None => Box::new(r),
                 };
-                (h, src)
+                (h, Src::Text(src))
             }
             Format::Bcf => {
-                let (h, src, used) = open_bcf(path, bgzf_threads, region.as_ref().filter(|_| opts.use_index))?;
+                let (h, dict, src, used) =
+                    crate::bcf::open(path, bgzf_threads, region.as_ref().filter(|_| opts.use_index))?;
                 used_index = used;
-                (h, src)
+                let in_region = match &region {
+                    Some(rg) => crate::bcf::region_contigs(&dict, rg),
+                    None => Vec::new(),
+                };
+                bcf_dict = Some((dict, in_region));
+                (h, Src::Bcf(src))
             }
         };
 
@@ -250,7 +260,10 @@ impl Reader {
         let batch_bytes = opts.batch_bytes;
         let feeder = std::thread::Builder::new()
             .name("gtreader-feed".into())
-            .spawn(move || feed(src, tx, batch_bytes))
+            .spawn(move || match src {
+                Src::Text(src) => feed(src, tx, batch_bytes),
+                Src::Bcf(src) => crate::bcf::feed(src, tx, batch_bytes),
+            })
             .ctx(|| "spawning reader thread".into())?;
 
         Ok(Reader {
@@ -267,6 +280,7 @@ impl Reader {
             done: false,
             n_lines: 0,
             ploidy: opts.ploidy,
+            bcf: bcf_dict,
             path: path.to_path_buf(),
         })
     }
@@ -301,7 +315,7 @@ impl Reader {
         self.ploidy
     }
 
-    /// Record lines read so far, including lines outside the region.
+    /// Records read so far, including records outside the region.
     pub fn lines_read(&self) -> u64 {
         self.n_lines
     }
@@ -335,68 +349,44 @@ impl Reader {
     }
 
     fn parse_chunk(&mut self, buf: &[u8]) -> Result<(Vec<Record>, bool)> {
-        let mut lines: Vec<&[u8]> = Vec::with_capacity(1024);
-        let tail = (!buf.is_empty() && buf.last() != Some(&b'\n')).then_some(buf.len());
-        let mut start = 0;
-        for nl in memchr::memchr_iter(b'\n', buf).chain(tail) {
-            let l = &buf[start..nl];
-            start = nl + 1;
-            let l = l.strip_suffix(b"\r").unwrap_or(l);
-            if !l.is_empty() && l[0] != b'#' {
-                lines.push(l);
-            }
-        }
-        self.n_lines += lines.len() as u64;
         let n_out = self.kept.len();
         let ploidy = self.ploidy;
         let keep = &self.keep;
-        let region = &self.region;
-        let work = || -> Vec<Result<Option<Record>>> {
-            lines
-                .par_iter()
-                .with_min_len(32)
-                .map(|l| {
-                    if let Some(rg) = region {
-                        // cheap pre-filter on CHROM/POS before decoding genotypes
-                        let (c, p) = chrom_pos(l);
-                        if !rg.contains(c, p) {
-                            return Ok(None);
-                        }
+        let region = self.region.as_ref();
+        let pool = self.pool.as_ref();
+        let seen = &mut self.seen_region_chrom;
+        match &self.bcf {
+            None => {
+                let mut lines: Vec<&[u8]> = Vec::with_capacity(1024);
+                let tail = (!buf.is_empty() && buf.last() != Some(&b'\n')).then_some(buf.len());
+                let mut start = 0;
+                for nl in memchr::memchr_iter(b'\n', buf).chain(tail) {
+                    let l = &buf[start..nl];
+                    start = nl + 1;
+                    let l = l.strip_suffix(b"\r").unwrap_or(l);
+                    if !l.is_empty() && l[0] != b'#' {
+                        lines.push(l);
                     }
-                    parse_line(l, keep, n_out, ploidy).map(Some)
-                })
-                .collect()
-        };
-        let recs = match &self.pool {
-            Some(p) => p.install(work),
-            None => work(),
-        };
-        let mut out = Vec::with_capacity(recs.len());
-        for r in recs {
-            if let Some(rec) = r? {
-                out.push(rec);
-            }
-        }
-        // Records are sorted by position within a chromosome, so stop once a line is
-        // past the region's end. After an index seek the file is also known to keep
-        // each chromosome contiguous, so leaving the region's chromosome ends it too.
-        let mut stop = false;
-        if let Some(rg) = region {
-            for l in &lines {
-                let (c, p) = chrom_pos(l);
-                if rg.same_chrom(c) {
-                    self.seen_region_chrom = true;
-                    if p > rg.end {
-                        stop = true;
-                        break;
-                    }
-                } else if self.used_index && self.seen_region_chrom {
-                    stop = true;
-                    break;
                 }
+                self.n_lines += lines.len() as u64;
+                let status = |l: &&[u8]| {
+                    let (c, p) = chrom_pos(l);
+                    (region.is_some_and(|rg| rg.same_chrom(c)), p)
+                };
+                run_items(pool, region, self.used_index, seen, &lines, status, |l| parse_line(l, keep, n_out, ploidy))
+            }
+            Some((dict, in_region)) => {
+                let recs = crate::bcf::split(buf)?;
+                self.n_lines += recs.len() as u64;
+                let status = |r: &crate::bcf::RawRecord<'_>| {
+                    let (cid, p) = crate::bcf::contig_pos(r);
+                    (usize::try_from(cid).ok().and_then(|i| in_region.get(i)).copied().unwrap_or(false), p)
+                };
+                run_items(pool, region, self.used_index, seen, &recs, status, |r| {
+                    crate::bcf::decode(r, dict, keep, n_out, ploidy as usize)
+                })
             }
         }
-        Ok((out, stop))
     }
 
     /// Read everything that is left into one vector.
@@ -441,6 +431,72 @@ impl std::fmt::Debug for Reader {
             .field("used_index", &self.used_index)
             .finish_non_exhaustive()
     }
+}
+
+/// Where the feeder reads from: text lines, or BCF records.
+enum Src {
+    Text(Box<dyn BufRead + Send>),
+    Bcf(Box<dyn Read + Send>),
+}
+
+/// Parse `items` (lines or BCF records) in parallel, keeping those in `region`.
+/// `status(item)` gives (is on the region's chromosome, 1-based position). Returns
+/// the records and whether reading can stop because the region has been passed.
+fn run_items<I: Sync>(
+    pool: Option<&rayon::ThreadPool>,
+    region: Option<&Region>,
+    used_index: bool,
+    seen_region_chrom: &mut bool,
+    items: &[I],
+    status: impl Fn(&I) -> (bool, u32) + Sync,
+    parse: impl Fn(&I) -> Result<Record> + Sync,
+) -> Result<(Vec<Record>, bool)> {
+    let work = || -> Vec<Result<Option<Record>>> {
+        items
+            .par_iter()
+            .with_min_len(32)
+            .map(|it| {
+                if let Some(rg) = region {
+                    // cheap pre-filter on CHROM/POS before decoding genotypes
+                    let (same, p) = status(it);
+                    if !(same && p >= rg.start && p <= rg.end) {
+                        return Ok(None);
+                    }
+                }
+                parse(it).map(Some)
+            })
+            .collect()
+    };
+    let recs = match pool {
+        Some(p) => p.install(work),
+        None => work(),
+    };
+    let mut out = Vec::with_capacity(recs.len());
+    for r in recs {
+        if let Some(rec) = r? {
+            out.push(rec);
+        }
+    }
+    // Records are sorted by position within a chromosome, so stop once one is past
+    // the region's end. After an index seek the file is also known to keep each
+    // chromosome contiguous, so leaving the region's chromosome ends it too.
+    let mut stop = false;
+    if let Some(rg) = region {
+        for it in items {
+            let (same, p) = status(it);
+            if same {
+                *seen_region_chrom = true;
+                if p > rg.end {
+                    stop = true;
+                    break;
+                }
+            } else if used_index && *seen_region_chrom {
+                stop = true;
+                break;
+            }
+        }
+    }
+    Ok((out, stop))
 }
 
 #[inline]
@@ -553,7 +609,7 @@ fn read_header_text<R: BufRead>(r: &mut R, shown: &str) -> Result<String> {
 /// Returns `Ok(None)` if there is no usable index (so the caller streams and filters),
 /// `Ok(Some(None))` if the index says the region holds no records, and
 /// `Ok(Some(Some(vp)))` with the position to seek to otherwise.
-fn index_seek(
+pub(crate) fn index_seek(
     path: &Path,
     region: &Region,
     bcf_contigs: Option<&[String]>,
@@ -592,106 +648,4 @@ fn index_seek(
         Ok(chunks) => Ok(Some(chunks.iter().map(|c| c.start()).min())),
         Err(_) => Ok(None),
     }
-}
-
-/// Channel-backed reader so a background thread can turn BCF records into VCF text.
-struct ChanReader {
-    rx: mpsc::Receiver<io::Result<Vec<u8>>>,
-    cur: Vec<u8>,
-    off: usize,
-}
-
-impl Read for ChanReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let n = {
-            let b = self.fill_buf()?;
-            let n = b.len().min(out.len());
-            out[..n].copy_from_slice(&b[..n]);
-            n
-        };
-        self.consume(n);
-        Ok(n)
-    }
-}
-
-impl BufRead for ChanReader {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        while self.off >= self.cur.len() {
-            match self.rx.recv() {
-                Ok(Ok(v)) => {
-                    self.cur = v;
-                    self.off = 0;
-                }
-                Ok(Err(e)) => return Err(e),
-                Err(_) => return Ok(&[]),
-            }
-        }
-        Ok(&self.cur[self.off..])
-    }
-    fn consume(&mut self, n: usize) {
-        self.off += n;
-    }
-}
-
-/// Open a BGZF BCF: a background thread decodes records with noodles and writes
-/// them as VCF text, which then goes through the same parser as VCF input.
-fn open_bcf(
-    path: &Path,
-    workers: NonZero<usize>,
-    region: Option<&Region>,
-) -> Result<(Header, Box<dyn BufRead + Send>, bool)> {
-    use noodles::vcf::variant::io::Write as _;
-    let shown = path.display().to_string();
-    let f = File::open(path).ctx(|| format!("opening {shown}"))?;
-    let mut reader = noodles::bcf::io::Reader::from(bgzf::io::MultithreadedReader::with_worker_count(workers, f));
-    let vh = reader.read_header().ctx(|| format!("reading BCF header of {shown}"))?;
-    let mut htext = Vec::new();
-    noodles::vcf::io::Writer::new(&mut htext).write_header(&vh).ctx(|| format!("converting BCF header of {shown}"))?;
-    let header = Header::parse(&String::from_utf8_lossy(&htext))?;
-
-    let mut used_index = false;
-    if let Some(rg) = region {
-        let names: Vec<String> = vh.contigs().keys().map(|k| k.to_string()).collect();
-        match index_seek(path, rg, Some(&names))? {
-            Some(Some(vp)) => {
-                reader.get_mut().seek_to_virtual_position(vp).ctx(|| format!("seeking in {shown}"))?;
-                used_index = true;
-            }
-            Some(None) => {
-                return Ok((header, Box::new(io::empty()), true));
-            }
-            None => {}
-        }
-    }
-
-    let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(8);
-    std::thread::Builder::new()
-        .name("gtreader-bcf".into())
-        .spawn(move || {
-            const SEND_AT: usize = 1 << 20;
-            let mut buf = Vec::with_capacity(SEND_AT + (1 << 16));
-            let mut rec = noodles::bcf::Record::default();
-            loop {
-                match reader.read_record(&mut rec) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let mut w = noodles::vcf::io::Writer::new(&mut buf);
-                        if let Err(e) = w.write_variant_record(&vh, &rec) {
-                            let _ = tx.send(Err(e));
-                            return;
-                        }
-                        if buf.len() >= SEND_AT && tx.send(Ok(std::mem::take(&mut buf))).is_err() {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        return;
-                    }
-                }
-            }
-            let _ = tx.send(Ok(buf));
-        })
-        .ctx(|| "spawning BCF thread".into())?;
-    Ok((header, Box::new(ChanReader { rx, cur: Vec::new(), off: 0 }), used_index))
 }

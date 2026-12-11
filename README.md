@@ -4,11 +4,13 @@ Fast, parallel reading of **genotypes** from VCF and BCF files, in Rust.
 
 `gtreader` reads the fields most genotype pipelines need (CHROM, POS, ID, REF,
 ALT and GT) and skips the rest. GT values become compact one-byte allele codes,
-two per sample, and each call keeps its phasing. A background thread
-decompresses the input while record lines are parsed in parallel batches with
-[rayon]. For panels with thousands of samples this is much faster than building
-full record objects. [noodles] handles BGZF, BCF decoding and the indexes, so
-the crate needs no htslib.
+`ploidy` per sample (2 by default), and each call keeps its phasing. A
+background thread decompresses the input while records are decoded in parallel
+batches with [rayon]. VCF lines go through a hand-written parser. BCF records
+are decoded straight from their binary layout, so packed BCF genotypes never
+become text. For panels with thousands of samples this is much faster than
+building full record objects. [noodles] handles BGZF, the BCF header and the
+indexes, so the crate needs no htslib.
 
 - **Inputs:** VCF, gzip VCF, BGZF VCF (`.vcf.gz`) and BGZF BCF, detected
   from the file contents rather than the name.
@@ -92,7 +94,7 @@ between parsing and BGZF decompression. By default a quarter goes to
 decompression (at least one thread), because with libdeflate parsing costs about
 five times as much CPU as inflating.
 `.decompress_threads(k)` changes the split. One more light thread feeds the
-pipeline (and for BCF one thread converts records to text).
+pipeline.
 
 ### Ploidy
 
@@ -114,8 +116,6 @@ call: a call that mixes `|` and `/` counts as unphased.
 
 - Allele indices above 253 are errors (`Error::Unsupported`), as are calls with
   more alleles than the reader's ploidy.
-- BCF records are converted to VCF text by noodles on one thread and then go
-  through the same parser, so BCF is slower than BGZF VCF.
 - Region queries assume the file is sorted by position within each chromosome,
   as `bgzip`/`tabix` require. Without an index, reading stops at the first record
   past the region's end on its chromosome.
@@ -192,14 +192,36 @@ What the CPU column shows:
 The region query used a tabix index written by `examples/index.rs`, and read
 only the indexed blocks.
 
+**BCF.** These runs used the first 300,000 chr22 records (751 million genotypes)
+as BGZF BCF, written by `examples/convert.rs`. They are compared with the
+earlier version, which had noodles convert each BCF record to VCF text on one
+thread. Other jobs were running (load average 25–40), except for the old
+conversion's 126 s run, which was taken at load 4; a second run under load took
+197 s.
+
+| Run, `--threads 8` | Wall | CPU (user+sys) | Genotypes/s |
+|---|---:|---:|---:|
+| Native BCF decoding | 0.9 s | 2.6 s | 835 M |
+| Same file, old text conversion | 126 s | 126 s | 6 M |
+| Region `22:20000000-21000000` with `.csi`, native | 0.10 s | 0.30 s | 536 M |
+| Same region, old text conversion | 11.9 s | 12.3 s | 5 M |
+| Full VCF chr22, alternated with the BCF runs | 3.6 s | 12.5 s | 770 M |
+
+Per genotype, BCF costs about 25% less CPU than VCF text (3.4 ns against 4.5 ns
+under the same load). Both decoders gave identical allele totals.
+
 ## Tests
 
 `cargo test` runs unit tests and integration tests on `tests/data`. The test
 data is the first 1,500 chr22 records of the public 1000 Genomes phase 3 release
 (`ALL.chr22.phase3.vcf.gz`) for six samples (HG00096 to HG00102), as BGZF VCF
-with a tabix index and as BCF with a CSI index. `examples/make_fixture.rs`
-rebuilds the data with noodles alone, and `examples/index.rs` writes a `.tbi` or
-`.csi` index for any BGZF VCF or BCF:
+with a tabix index and as BCF with a CSI index. Other tests write awkward
+records (haploid, missing, 70 ALT alleles, mixed ploidy) as both VCF and
+noodles-written BCF and check that the two decoders agree exactly.
+
+Three examples need only noodles, not htslib. `examples/make_fixture.rs` rebuilds
+the test data, `examples/index.rs` writes a `.tbi` or `.csi` index for any BGZF
+VCF or BCF, and `examples/convert.rs` turns any VCF into an indexed BCF:
 
 ```sh
 cargo run --release --example make_fixture -- ALL.chr22.phase3.vcf.gz tests/data

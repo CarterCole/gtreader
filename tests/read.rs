@@ -58,14 +58,6 @@ fn in_region(recs: &[Record], rg: &Region) -> Vec<Record> {
     recs.iter().filter(|r| rg.contains(&r.chrom, r.pos)).cloned().collect()
 }
 
-/// BCF goes through noodles, which may write IDs differently; compare the rest.
-fn strip_ids(mut v: Vec<Record>) -> Vec<Record> {
-    for r in &mut v {
-        r.id.clear();
-    }
-    v
-}
-
 fn copies(dir: &Path) -> (PathBuf, PathBuf) {
     let text = vcf_text();
     let plain = dir.join("x.vcf");
@@ -107,7 +99,7 @@ fn every_format_agrees() {
     let mut r = Reader::open(data("chr22_1kg.bcf")).unwrap();
     assert_eq!(r.format(), Format::Bcf);
     assert_eq!(r.samples(), SAMPLES);
-    assert_eq!(strip_ids(r.read_all().unwrap()), strip_ids(want));
+    assert_eq!(r.read_all().unwrap(), want);
 }
 
 #[test]
@@ -122,7 +114,7 @@ fn sample_filters() {
     let f = SampleFilter::exclude(["HG00096", "HG00100"]);
     let mut r = Reader::builder().samples(f).open(data("chr22_1kg.bcf")).unwrap();
     assert_eq!(r.samples(), ["HG00097", "HG00099", "HG00101", "HG00102"]);
-    assert_eq!(strip_ids(r.read_all().unwrap()), strip_ids(naive(&text, &[1, 2, 4, 5])));
+    assert_eq!(r.read_all().unwrap(), naive(&text, &[1, 2, 4, 5]));
 
     let f = SampleFilter::include(Vec::<String>::new());
     let recs = Reader::builder().samples(f).open(data("chr22_1kg.vcf.gz")).unwrap().read_all().unwrap();
@@ -149,7 +141,7 @@ fn regions_with_and_without_index() {
                 let mut r = Reader::builder().region(rg.clone()).use_index(use_index).open(&path).unwrap();
                 assert_eq!(r.used_index(), indexed && use_index, "{spec} {path:?}");
                 let got = r.read_all().unwrap();
-                assert_eq!(strip_ids(got), strip_ids(want.clone()), "{spec} {path:?} index={use_index}");
+                assert_eq!(got, want, "{spec} {path:?} index={use_index}");
             }
         }
     }
@@ -337,4 +329,66 @@ fn ploidy_one_and_diploid_data_at_higher_ploidy() {
     let recs = Reader::builder().ploidy(1).open(&p).unwrap().read_all().unwrap();
     assert_eq!(recs[0].gt, [1, MISSING]);
     assert_eq!(recs[0].genotype(0), (1, ABSENT));
+}
+
+/// Records that stress BCF decoding: haploid, missing, many alleles (70 ALTs force
+/// 16-bit GT values), GT not first, FORMAT without GT, IDs, mixed ploidy. (A
+/// record with no FORMAT column at all is covered by the text tests; noodles cannot
+/// read one to write it as BCF.)
+fn awkward_vcf() -> String {
+    let many_alts: Vec<String> = (0..70).map(|i| format!("A{}", "C".repeat(i + 1))).collect();
+    let mut s = String::from(
+        "##fileformat=VCFv4.3\n\
+##contig=<ID=chrX,length=1000000>\n\
+##contig=<ID=chrY,length=1000000>\n\
+##INFO=<ID=AF,Number=A,Type=Float,Description=\"AF\">\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tm1\tf1\tf2\n\
+chrX\t100\trs1;rs9\tA\tG\t50\tPASS\tAF=0.5\tGT\t1\t0|1\t1/1\n\
+chrX\t200\t.\tC\tT,G,A,AC,AG,AT,CA,CG,CT,GA,GC,GG\t.\t.\t.\tGT:DP\t.:3\t12|0:5\t./.:0\n\
+chrX\t300\t.\tG\t.\t.\t.\t.\tDP:GT\t3:0\t4:1\t5:.|1\n\
+chrX\t400\trs4\tG\tT\t.\t.\t.\tDP\t1\t2\t3\n",
+    );
+    s.push_str(&format!("chrX\t500\t.\tA\t{}\t.\t.\t.\tGT\t70|3\t69/0\t.\n", many_alts.join(",")));
+    s.push_str("chrY\t10\t.\tA\tC\t.\t.\t.\tGT\t0/1/1/1\t1|0|0\t1\n");
+    s
+}
+
+#[test]
+fn bcf_matches_vcf_on_awkward_records() {
+    let text = awkward_vcf();
+    let dir = tempfile::tempdir().unwrap();
+    let vcf = dir.path().join("a.vcf");
+    std::fs::write(&vcf, &text).unwrap();
+    let bcf = dir.path().join("a.bcf");
+    write_bcf(&text, &bcf);
+    for ploidy in [4u8, 5] {
+        let from_vcf = Reader::builder().ploidy(ploidy).open(&vcf).unwrap().read_all().unwrap();
+        let from_bcf = Reader::builder().ploidy(ploidy).open(&bcf).unwrap().read_all().unwrap();
+        assert_eq!(from_vcf.len(), 6);
+        for (a, b) in from_vcf.iter().zip(&from_bcf) {
+            assert_eq!(a, b, "ploidy {ploidy}, {}:{}", a.chrom, a.pos);
+        }
+    }
+    let recs = Reader::builder().ploidy(4).open(&bcf).unwrap().read_all().unwrap();
+    assert_eq!(recs[0].id, "rs1;rs9");
+    assert_eq!(recs[0].alleles(0), [1, ABSENT, ABSENT, ABSENT]);
+    assert_eq!(recs[4].alts.len(), 70);
+    assert_eq!(recs[4].alleles(0), [70, 3, ABSENT, ABSENT]);
+    assert_eq!(recs[3].gt, [MISSING; 12]);
+    assert_eq!(recs[5].alleles(1), [1, 0, 0, ABSENT]);
+
+    // diploid reader: the tetraploid call fails the same way for both formats
+    for path in [&vcf, &bcf] {
+        let e = Reader::open(path).unwrap().read_all().unwrap_err();
+        assert!(e.to_string().contains("chrY:10") && e.to_string().contains(".ploidy(4)"), "{path:?}: {e}");
+    }
+    // regions and sample subsets on the same data
+    let rg = Region::parse("X:150-450").unwrap();
+    let f = SampleFilter::include(["f2", "m1"]);
+    let a = Reader::builder().ploidy(4).region(rg.clone()).samples(f.clone()).open(&vcf).unwrap().read_all().unwrap();
+    let b = Reader::builder().ploidy(4).region(rg).samples(f).open(&bcf).unwrap().read_all().unwrap();
+    assert_eq!(a.iter().map(|r| r.pos).collect::<Vec<_>>(), [200, 300, 400]);
+    assert_eq!(a, b);
 }
